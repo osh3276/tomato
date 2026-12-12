@@ -1,0 +1,5 @@
+# build output
+/tomato
+
+# local Go caches (used when building in restricted environments)
+.cache/
