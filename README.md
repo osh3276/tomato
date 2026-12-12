@@ -6,7 +6,7 @@ a small pomodoro timer for the terminal, built with go and
 deepseek i did nothing. maybe ill port this to python someday
 
 ## run
-
+download the repo and run:
 ```sh
 go run .
 ```
