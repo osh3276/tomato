@@ -40,6 +40,8 @@ type config struct {
 	longBreak      time.Duration
 	sessions       int // focus sessions per set
 	longBreakEvery int // focus sessions between long breaks
+	sound          bool
+	font           string
 }
 
 func (c config) duration(p phase) time.Duration {
@@ -59,7 +61,12 @@ const (
 	maxSessions        = 12
 )
 
-var settingLabels = []string{"focus", "short break", "long break", "long break every", "sessions"}
+var settingLabels = []string{"focus", "short break", "long break", "long break every", "sessions", "sound", "font"}
+
+const (
+	soundSetting = 5
+	fontSetting  = 6
+)
 
 var (
 	accentFocus = lipgloss.AdaptiveColor{Light: "#D64545", Dark: "#FF7575"}
@@ -71,15 +78,23 @@ var (
 // tickMsg fires several times per second so the clock stays smooth.
 type tickMsg struct{}
 
+// soundResultMsg reports whether the chime played successfully.
+type soundResultMsg struct{ err error }
+
 func tickCmd() tea.Cmd {
 	return tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return tickMsg{} })
 }
 
-// bellCmd rings the terminal bell, which doubles as a desktop alert in most
-// terminal emulators.
-func bellCmd() tea.Msg {
-	fmt.Fprint(os.Stdout, "\a")
-	return nil
+// jingleCmd plays the chime for the phase we are entering. It returns nil when
+// sound is disabled.
+func (m model) jingleCmd(next phase) tea.Cmd {
+	if !m.cfg.sound {
+		return nil
+	}
+	notes := notesFor(next)
+	return func() tea.Msg {
+		return soundResultMsg{err: playJingle(notes)}
+	}
 }
 
 type model struct {
@@ -100,8 +115,9 @@ type model struct {
 	settingsCursor int
 
 	// savePath is empty when persistence is unavailable.
-	savePath string
-	saveErr  bool
+	savePath    string
+	saveErr     bool
+	soundNotice string
 
 	width  int
 	height int
@@ -138,7 +154,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.toggle()
 			return m, nil
 		case "s", "n":
-			return m, m.advance(false)
+			return m, m.advance()
 		case "r":
 			m.reset()
 			return m, nil
@@ -152,11 +168,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.paused {
 			remaining := m.deadline.Sub(m.now())
 			if remaining <= 0 {
-				return m, tea.Batch(m.advance(true), tickCmd())
+				return m, tea.Batch(m.advance(), tickCmd())
 			}
 			m.remaining = remaining
 		}
 		return m, tickCmd()
+
+	case soundResultMsg:
+		if msg.err != nil {
+			m.soundNotice = "audio failed"
+		} else {
+			m.soundNotice = ""
+		}
+		return m, nil
 	}
 	return m, nil
 }
@@ -172,8 +196,20 @@ func (m model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "down", "j", "tab":
 		m.settingsCursor = (m.settingsCursor + 1) % len(settingLabels)
 	case "left", "h", "-", "_":
+		if m.settingsCursor == soundSetting {
+			m.cfg.sound = false
+			m.soundNotice = ""
+			m.persist()
+			return m, nil
+		}
 		m.adjustSetting(-1)
 	case "right", "l", "+", "=":
+		if m.settingsCursor == soundSetting {
+			m.cfg.sound = true
+			m.soundNotice = ""
+			m.persist()
+			return m, m.jingleCmd(phaseShortBreak)
+		}
 		m.adjustSetting(1)
 	}
 	return m, nil
@@ -237,6 +273,10 @@ func (m *model) adjustSetting(delta int) {
 		m.cfg.longBreakEvery = clampInt(m.cfg.longBreakEvery+delta, 1, maxSessions)
 	case 4:
 		m.cfg.sessions = clampInt(m.cfg.sessions+delta, 1, maxSessions)
+	case 5:
+		m.cfg.sound = delta > 0
+	case 6:
+		m.cfg.font = nextFontName(m.cfg.font, delta)
 	}
 
 	if m.settingsCursor < 3 {
@@ -279,7 +319,7 @@ func clampInt(n, min, max int) int {
 	return n
 }
 
-func (m *model) advance(completed bool) tea.Cmd {
+func (m *model) advance() tea.Cmd {
 	switch m.phase {
 	case phaseFocus:
 		m.focusDone++
@@ -303,10 +343,7 @@ func (m *model) advance(completed bool) tea.Cmd {
 	m.paused = false
 	m.deadline = m.now().Add(m.remaining)
 
-	if completed {
-		return bellCmd
-	}
-	return nil
+	return m.jingleCmd(m.phase)
 }
 
 func (m model) displayRemaining() time.Duration {
@@ -430,8 +467,18 @@ func (m model) settingValue(i int) string {
 		return formatDuration(m.cfg.longBreak)
 	case 3:
 		return fmt.Sprintf("%d", m.cfg.longBreakEvery)
-	default:
+	case 4:
 		return fmt.Sprintf("%d", m.cfg.sessions)
+	case 5:
+		if m.cfg.sound {
+			return "on"
+		}
+		return "off"
+	default:
+		if m.cfg.font == "" {
+			return "classic"
+		}
+		return m.cfg.font
 	}
 }
 
@@ -444,35 +491,50 @@ func formatDuration(d time.Duration) string {
 
 const cardWidth = 40
 
+func (m model) clockRows() []string {
+	return renderClock(fontByName(m.cfg.font), formatClock(m.displayRemaining()))
+}
+
 func (m model) View() string {
 	if m.settingsOpen {
 		return m.settingsView()
 	}
-	if m.width > 0 && (m.width < 48 || m.height < 20) {
+
+	rows := m.clockRows()
+	contentWidth := cardWidth
+	for _, row := range rows {
+		if w := lipgloss.Width(row); w > contentWidth {
+			contentWidth = w
+		}
+	}
+
+	// Keep a small margin around the card so wide fonts fall back cleanly.
+	if m.width > 0 && (m.width < contentWidth+8 || m.height < len(rows)+16) {
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.compactView())
 	}
-	view := m.cardView()
+
+	view := m.cardView(rows, contentWidth)
 	if m.width == 0 {
 		return view
 	}
 	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, view)
 }
 
-func (m model) cardView() string {
+func (m model) cardView(clockRows []string, width int) string {
 	accent := m.accent()
 	bold := lipgloss.NewStyle().Bold(true)
 	muted := lipgloss.NewStyle().Foreground(mutedColor)
-	center := lipgloss.NewStyle().Width(cardWidth).Align(lipgloss.Center)
+	center := lipgloss.NewStyle().Width(width).Align(lipgloss.Center)
 
 	left := bold.Foreground(accent).Render(strings.ToUpper(m.phase.String()))
 	if m.paused && !m.atStart() {
 		left += muted.Render("  paused")
 	}
-	header := spread(left, muted.Render(m.sessionLabel()), cardWidth)
+	header := spread(left, muted.Render(m.sessionLabel()), width)
 
 	clockStyle := bold.Foreground(accent)
 	var clock strings.Builder
-	for i, row := range renderClock(formatClock(m.displayRemaining())) {
+	for i, row := range clockRows {
 		if i > 0 {
 			clock.WriteByte('\n')
 		}
@@ -489,7 +551,7 @@ func (m model) cardView() string {
 		"",
 		center.Render(muted.Render(m.completionLabel())),
 		center.Render(m.sessionDots()),
-		center.Render(m.progressBar(cardWidth)),
+		center.Render(m.progressBar(width)),
 		"",
 		center.Render(muted.Render(help[0])),
 		center.Render(muted.Render(help[1])),
@@ -512,7 +574,7 @@ func (m model) settingsView() string {
 	if m.width == 0 {
 		return card
 	}
-	if m.width >= 48 && m.height >= 14 {
+	if m.width >= 48 && m.height >= 16 {
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, card)
 	}
 
@@ -532,6 +594,8 @@ func (m model) settingsBody(width int) string {
 	status := muted.Render("timer paused")
 	if m.saveErr {
 		status = lipgloss.NewStyle().Foreground(accentFocus).Render("not saved")
+	} else if m.soundNotice != "" {
+		status = lipgloss.NewStyle().Foreground(accentFocus).Render(m.soundNotice)
 	}
 	if width >= 28 {
 		title = spread(title, status, width)
@@ -653,6 +717,8 @@ func defaultConfig() config {
 		longBreak:      15 * time.Minute,
 		sessions:       4,
 		longBreakEvery: 4,
+		sound:          true,
+		font:           "classic",
 	}
 }
 
@@ -664,6 +730,8 @@ type storedConfig struct {
 	LongBreak      string `json:"long_break"`
 	LongBreakEvery int    `json:"long_break_every"`
 	Sessions       int    `json:"sessions"`
+	Sound          *bool  `json:"sound,omitempty"`
+	Font           string `json:"font,omitempty"`
 }
 
 func configFilePath() (string, error) {
@@ -703,6 +771,12 @@ func loadConfig(path string, base config) config {
 		// interval; treat it as the whole set to preserve their behavior.
 		base.sessions = base.longBreakEvery
 	}
+	if stored.Sound != nil {
+		base.sound = *stored.Sound
+	}
+	if stored.Font != "" && fontExists(stored.Font) {
+		base.font = stored.Font
+	}
 	return base
 }
 
@@ -715,12 +789,15 @@ func parseStoredDuration(s string) (time.Duration, bool) {
 }
 
 func saveConfig(path string, cfg config) error {
+	sound := cfg.sound
 	data, err := json.MarshalIndent(storedConfig{
 		Work:           cfg.work.String(),
 		ShortBreak:     cfg.shortBreak.String(),
 		LongBreak:      cfg.longBreak.String(),
 		LongBreakEvery: cfg.longBreakEvery,
 		Sessions:       cfg.sessions,
+		Sound:          &sound,
+		Font:           cfg.font,
 	}, "", "  ")
 	if err != nil {
 		return err

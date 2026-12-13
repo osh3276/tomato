@@ -22,25 +22,7 @@ var bigGlyphs = map[rune][]string{
 	':': {"    ", " ██ ", "    ", " ██ ", "    "},
 }
 
-// renderClock turns a clock string such as "24:59" into five rows of block art.
-// Unknown runes fall back to a colon so the layout never breaks.
-func renderClock(text string) []string {
-	const height = 5
-	rows := make([]string, height)
-	for i, r := range text {
-		glyph, ok := bigGlyphs[r]
-		if !ok {
-			glyph = bigGlyphs[':']
-		}
-		for row := 0; row < height; row++ {
-			if i > 0 {
-				rows[row] += "  "
-			}
-			rows[row] += glyph[row]
-		}
-	}
-	return rows
-}
+// renderClock lives in fonts.go.
 
 // formatClock renders a duration as mm:ss, or h:mm:ss when it runs past an hour.
 // It rounds up so a fresh 25 minute timer reads 25:00, not 24:59.

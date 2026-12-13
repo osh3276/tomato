@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -17,6 +19,8 @@ func testConfig() config {
 		longBreak:      15 * time.Minute,
 		sessions:       4,
 		longBreakEvery: 4,
+		sound:          true,
+		font:           "classic",
 	}
 }
 
@@ -122,7 +126,7 @@ func TestSkipAdvancesSession(t *testing.T) {
 	now := time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
 	m := newTestModel(&now)
 
-	m.advance(false)
+	m.advance()
 
 	if m.phase != phaseShortBreak {
 		t.Fatalf("phase = %v, want short break", m.phase)
@@ -134,7 +138,7 @@ func TestSkipAdvancesSession(t *testing.T) {
 		t.Fatal("skipped phase should start running")
 	}
 
-	m.advance(false)
+	m.advance()
 
 	if m.phase != phaseFocus {
 		t.Fatalf("phase = %v, want focus", m.phase)
@@ -153,7 +157,7 @@ func TestSkippingWalksThroughSet(t *testing.T) {
 
 	// focus, short, focus, short, focus, short, focus
 	for i := 0; i < 7; i++ {
-		m.advance(false)
+		m.advance()
 	}
 
 	if m.phase != phaseLongBreak {
@@ -315,7 +319,7 @@ func TestSettingsViewRendersMenu(t *testing.T) {
 	m.openSettings()
 
 	view := m.View()
-	for _, want := range []string{"SETTINGS", "focus", "short break", "long break every", "sessions", "25m", "esc close"} {
+	for _, want := range []string{"SETTINGS", "focus", "short break", "long break every", "sessions", "sound", "font", "classic", "25m", "esc close"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("settings view is missing %q:\n%s", want, view)
 		}
@@ -334,6 +338,10 @@ func TestSettingsSaveToDisk(t *testing.T) {
 	}
 	m.settingsCursor = 4
 	m.adjustSetting(-1)
+	m.settingsCursor = 5
+	m.adjustSetting(-1)
+	m.settingsCursor = 6
+	m.adjustSetting(1)
 
 	if m.saveErr {
 		t.Fatal("settings failed to save")
@@ -349,6 +357,12 @@ func TestSettingsSaveToDisk(t *testing.T) {
 	if got.longBreakEvery != 4 {
 		t.Errorf("longBreakEvery = %d, want 4", got.longBreakEvery)
 	}
+	if got.sound {
+		t.Error("sound = true, want false after toggling it off")
+	}
+	if got.font != "mini" {
+		t.Errorf("font = %q, want mini", got.font)
+	}
 }
 
 func TestSaveAndLoadConfig(t *testing.T) {
@@ -359,6 +373,8 @@ func TestSaveAndLoadConfig(t *testing.T) {
 		longBreak:      20 * time.Minute,
 		sessions:       6,
 		longBreakEvery: 3,
+		sound:          true,
+		font:           "mini",
 	}
 	if err := saveConfig(path, want); err != nil {
 		t.Fatalf("saveConfig: %v", err)
@@ -375,6 +391,79 @@ func TestLoadConfigIgnoresBadJSON(t *testing.T) {
 	}
 	if got := loadConfig(path, defaultConfig()); got != defaultConfig() {
 		t.Fatalf("loadConfig = %+v, want defaults", got)
+	}
+}
+
+func TestLoadConfigSound(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"sound": false}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadConfig(path, defaultConfig()); got.sound {
+		t.Error("sound = true, want false from config")
+	}
+
+	// Configs written before the sound setting existed keep sound on.
+	if err := os.WriteFile(path, []byte(`{"work": "25m"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadConfig(path, defaultConfig()); !got.sound {
+		t.Error("sound = false, want default true for legacy config")
+	}
+}
+
+func TestSettingsSoundToggle(t *testing.T) {
+	now := time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
+	m := newTestModel(&now)
+	m.width, m.height = 80, 24
+	m.openSettings()
+	m.settingsCursor = soundSetting
+
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	m = next.(model)
+	if m.cfg.sound {
+		t.Fatal("left should turn sound off")
+	}
+
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	m = next.(model)
+	if !m.cfg.sound {
+		t.Fatal("right should turn sound on")
+	}
+	if cmd == nil {
+		t.Fatal("turning sound on should return a preview command")
+	}
+}
+
+func TestJingleDisabledWhenSoundOff(t *testing.T) {
+	now := time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
+	m := newTestModel(&now)
+
+	m.cfg.sound = false
+	if cmd := m.jingleCmd(phaseShortBreak); cmd != nil {
+		t.Fatal("jingleCmd should be nil when sound is off")
+	}
+
+	m.cfg.sound = true
+	if cmd := m.jingleCmd(phaseShortBreak); cmd == nil {
+		t.Fatal("jingleCmd should be set when sound is on")
+	}
+}
+
+func TestSoundResultUpdatesNotice(t *testing.T) {
+	now := time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
+	m := newTestModel(&now)
+
+	next, _ := m.Update(soundResultMsg{err: errors.New("no audio device")})
+	m = next.(model)
+	if m.soundNotice == "" {
+		t.Fatal("a failed playback should set the audio notice")
+	}
+
+	next, _ = m.Update(soundResultMsg{})
+	m = next.(model)
+	if m.soundNotice != "" {
+		t.Fatalf("notice = %q, want it cleared after success", m.soundNotice)
 	}
 }
 
@@ -441,7 +530,7 @@ func TestExpectedDoneAtStart(t *testing.T) {
 func TestExpectedDoneDuringShortBreak(t *testing.T) {
 	now := time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
 	m := newTestModel(&now)
-	m.advance(false)
+	m.advance()
 
 	want := now.Add(105 * time.Minute)
 	if got := m.expectedDone(); !got.Equal(want) {
@@ -560,7 +649,7 @@ func TestExpectedDoneDuringLongBreak(t *testing.T) {
 	now := time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
 	m := newTestModel(&now)
 	for i := 0; i < 7; i++ {
-		m.advance(false)
+		m.advance()
 	}
 
 	want := now.Add(15 * time.Minute)
@@ -616,13 +705,13 @@ func TestViewFallsBackToCompactLayout(t *testing.T) {
 }
 
 func TestRenderClockKeepsRowsAligned(t *testing.T) {
-	rows := renderClock("25:00")
+	rows := renderClock(fontByName("classic"), "25:00")
 	if len(rows) != 5 {
 		t.Fatalf("rows = %d, want 5", len(rows))
 	}
 	want := 4*5 + 2*4 // five 4-wide glyphs plus four two-cell gaps
 	for i, row := range rows {
-		if got := len([]rune(row)); got != want {
+		if got := utf8.RuneCountInString(row); got != want {
 			t.Errorf("row %d width = %d, want %d", i, got, want)
 		}
 	}
