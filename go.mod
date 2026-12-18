@@ -1,4 +1,4 @@
-module tomato
+module github.com/osh3276/tomato
 
 go 1.24.0
 
