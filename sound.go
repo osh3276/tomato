@@ -25,9 +25,9 @@ type note struct {
 var (
 	// focusJingle rises as a work period begins.
 	focusJingle = []note{
-		{freq: 1046.50, dur: 130 * time.Millisecond}, // C6
-		{freq: 1318.51, dur: 130 * time.Millisecond}, // E6
-		{freq: 1567.98, dur: 280 * time.Millisecond}, // G6
+		{freq: 523.25, dur: 280 * time.Millisecond}, // C5
+		{freq: 659.25, dur: 130 * time.Millisecond}, // E5
+		{freq: 783.99, dur: 130 * time.Millisecond}, // G5
 	}
 
 	// breakJingle settles back down as work period ends.
